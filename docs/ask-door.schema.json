@@ -1,0 +1,36 @@
+{
+  "$id": "guardian.ask_door/1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Guardian ask-door event",
+  "description": "Emitted by guardian (one JSON object, one line) when a launch verdict is Ask (AI-SPEC.md section 5). Guardian only emits; the desktop layer renders it (e.g. Rocky jiggle - Erin interface) and collects the user's choice. Guardian does not launch anything. Never emitted for allow/deny verdicts, for a launch with a denied capability, or for the later not-approvable qemu/wasm engines, which cannot be allowed or ask-approved.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "event", "ts_unix", "decision", "engine", "format", "arch", "path", "capabilities", "capability_verdicts", "reasons", "prompt", "choices"],
+  "properties": {
+    "schema": { "const": "guardian.ask_door/1" },
+    "event": { "const": "ask_door" },
+    "ts_unix": { "type": "integer", "minimum": 0 },
+    "decision": { "const": "ask" },
+    "engine": { "enum": ["native", "wine", "darling", "dos"] },
+    "format": { "type": "string", "examples": ["elf", "pe", "macho", "mz-dos", "com"] },
+    "arch": { "type": "string", "examples": ["x86_64", "i386", "none"] },
+    "path": { "type": "string", "description": "Absolute path of the binary requesting launch." },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["fs-read-home", "fs-write-home", "fs-read-system", "network", "spawn-process", "clipboard", "display", "audio", "devices"] }
+    },
+    "capability_verdicts": {
+      "type": "object",
+      "description": "Per-capability verdicts (AI-SPEC.md section 5) for the requested capabilities. An ask-door event never contains a deny verdict.",
+      "additionalProperties": { "enum": ["allow", "ask"] },
+      "propertyNames": { "enum": ["fs-read-home", "fs-write-home", "fs-read-system", "network", "spawn-process", "clipboard", "display", "audio", "devices"] }
+    },
+    "reasons": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+    "prompt": { "type": "string" },
+    "choices": {
+      "type": "array",
+      "items": { "enum": ["allow_once", "allow_remember_hash", "deny"] }
+    }
+  }
+}

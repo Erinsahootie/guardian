@@ -1,0 +1,106 @@
+# guardian
+
+Policy layer for Universal (amd64 host), aligned to
+`universal-specs` AI-SPEC.md §5. Evaluated **before** any engine
+launches a binary. Guardian decides and records; it never launches
+anything itself.
+
+Std-only Rust crate + CLI, zero dependencies. GPL-3.0-or-later.
+
+## Policy
+
+Input: `engine`, `format`, `arch`, `path`, requested capabilities.
+Output: per-capability verdicts plus an overall decision —
+`allow` / `ask` / `deny` with reasons (deny beats ask beats allow).
+There is no `warn` verdict (pre-round-4 terminology).
+
+Exactly nine capabilities (AI-SPEC.md §5, in spec order):
+`fs-read-home`, `fs-write-home`, `fs-read-system`, `network`,
+`spawn-process`, `clipboard`, `display`, `audio`, `devices`.
+
+Default verdicts:
+
+| Capability | `native` | `wine` / `darling` / `dos` | `qemu` / `wasm` |
+|---|---|---|---|
+| `fs-read-home` | allow | ask | deny |
+| `fs-write-home` | allow | ask | deny |
+| `fs-read-system` | allow | deny (beyond prefix/container) | deny |
+| `network` | allow | ask | deny |
+| `spawn-process` | allow | deny (outside engine process tree) | deny |
+| `clipboard` | allow | ask | deny |
+| `display` | allow | allow | deny |
+| `audio` | allow | allow | deny |
+| `devices` | allow | ask | deny |
+
+- `ask` = prompt the user once; remember per binary hash if they
+  choose (`allow_remember_hash`).
+- **`qemu` / `wasm` are not approvable.** They are documented later
+  engines, kept in the engine set with `routed: false`, but a request
+  naming them is always overall `deny` with every requested
+  capability `deny` — even with no capabilities requested — and no
+  ask-door event is ever emitted for them. They cannot be allowed
+  or ask-approved until a later spec round defines their policy.
+- **Default deny.** Unknown engine, format, arch, or capability →
+  deny, with every requested capability `deny`. Wrong arch or
+  format for the engine → deny. Non-absolute path → deny. Legacy
+  capability names (`fs-home`, `fs-root`, `net`, `exec-child`) are
+  unknown capabilities, not aliases, and deny.
+- Engines (§4): `native` = elf on x86_64 **or i386**,
+  `wine` = pe on x86_64 or i386 via WoW64, `darling` = macho on
+  x86_64 **or i386**, `dos` = mz-dos|com (arch `none`). Canonical
+  spec spellings preferred; legacy `amd64`, `mach-o`, `mz`, `i8086`
+  still accepted as aliases.
+
+## Ask-door event
+
+An `ask` verdict can emit one line of JSON conforming to
+[`docs/ask-door.schema.json`](docs/ask-door.schema.json)
+(`schema: guardian.ask_door/1`), including the per-capability
+verdict map. That event is the entire interface to the desktop
+layer: guardian emits, Erin/Rocky renders it (jiggle) and collects
+`allow_once` / `allow_remember_hash` / `deny`. Guardian does not
+touch Rocky/Torus. `--warn-door` / `warn_door_event_json` remain as
+deprecated aliases emitting the same ask-door event.
+
+## Audit log
+
+Append-only, hash-chained, one line per verdict:
+
+```
+seq<TAB>prev_hash_hex<TAB>hash_hex<TAB>verdict_json
+```
+
+Hash is hand-rolled **FNV-1a 64-bit** (std has no SHA; crate is
+std-only). **FNV is not cryptographic.** The chain is tamper-*evident*
+against naive edits — changing, deleting, or reordering a line breaks
+`verify-audit` — but an attacker who can rewrite the whole file can
+recompute it, and truncating the tail leaves a valid prefix. It is an
+integrity tripwire, not proof. Upgrade path: swap in SHA-256 when a
+crypto dependency is allowed; the line format does not change.
+
+## CLI
+
+```sh
+guardian eval --engine wine --format pe --arch i386 \
+    --path /opt/app/run.exe --cap display --cap network \
+    --audit audit.log --ask-door
+guardian verify-audit audit.log
+```
+
+`eval` prints verdict JSON on stdout (including
+`capability_verdicts`), plus the ask-door event line when
+`--ask-door` is given and the verdict is ask.
+Exit codes: allow `0`, ask `2`, deny `3`, usage `64`, I/O error `1`.
+
+## Tests
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+Nine-capability table (§5 defaults per engine), policy matrix
+(allow/ask/deny incl. native/darling i386, qemu/wasm not
+approvable, unknown + wrong-arch default deny), ask-door
+emission/escaping, audit chain append/verify, and
+tamper/delete/reorder detection.
