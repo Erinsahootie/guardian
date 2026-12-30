@@ -18,7 +18,8 @@ Exactly nine capabilities (AI-SPEC.md §5, in spec order):
 `fs-read-home`, `fs-write-home`, `fs-read-system`, `network`,
 `spawn-process`, `clipboard`, `display`, `audio`, `devices`.
 
-Default verdicts:
+Default verdicts — the §5 matrix below is **settled, confirmed by
+Erin + Joel 2026-12-29** (not a proposal):
 
 | Capability | `native` | `wine` / `darling` / `dos` | `qemu` / `wasm` |
 |---|---|---|---|
@@ -34,12 +35,14 @@ Default verdicts:
 
 - `ask` = prompt the user once; remember per binary hash if they
   choose (`allow_remember_hash`).
-- **`qemu` / `wasm` are not approvable.** They are documented later
-  engines, kept in the engine set with `routed: false`, but a request
-  naming them is always overall `deny` with every requested
-  capability `deny` — even with no capabilities requested — and no
-  ask-door event is ever emitted for them. They cannot be allowed
-  or ask-approved until a later spec round defines their policy.
+- `.COM` routes to `dos`, so the `dos` column applies to `.COM`
+  unchanged — no separate `.COM` defaults.
+- **`qemu` / `wasm` are not approvable — settled default `deny`,
+  never `ask`** (confirmed Erin + Joel 2026-12-29). They are kept
+  in the engine set with `routed: false`, but a request naming
+  them is always overall `deny` with every requested capability
+  `deny` — even with no capabilities requested — and no ask-door
+  event is ever emitted for them.
 - **Default deny.** Unknown engine, format, arch, or capability →
   deny, with every requested capability `deny`. Wrong arch or
   format for the engine → deny. Non-absolute path → deny. Legacy
@@ -139,12 +142,16 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Nine-capability table (§5 defaults per engine), policy matrix
-(allow/ask/deny incl. native/darling i386, qemu/wasm not
-approvable, unknown + wrong-arch default deny), ask-door
+Nine-capability table (§5 settled defaults: all 9 ×
+native/wine/darling/dos at table and `evaluate()` level, `.COM`
+= `dos` defaults unchanged, qemu/wasm deny-never-ask), policy
+matrix (allow/ask/deny incl. native/darling i386, unknown +
+wrong-arch default deny), ask-door
 emission/escaping, audit chain append/verify, and
 tamper/delete/reorder detection. Remembered store
-(`tests/remembered.rs`): remember-allow/deny, hard-deny +
-qemu/wasm never rememberable or overridable, corrupt file
+(`tests/remembered.rs`): remember-allow/deny, ask-only gate
+exhaustively (every engine × 9 caps × allow/deny/ask), hard-deny +
+qemu/wasm never rememberable or overridable (incl. hand-edited
+store), corrupt file
 ignore-and-report, revoke (one cap / whole hash), hash/engine
 mismatch asks again, expiry, no-ambient-store, CLI round-trip.

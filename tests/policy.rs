@@ -412,3 +412,70 @@ fn audit_chain_detects_tamper_delete_and_reorder() {
 
     let _ = std::fs::remove_file(&log);
 }
+
+#[test]
+fn settled_section_5_defaults_at_evaluate_level_all_engines() {
+    // §5 default matrix confirmed settled by Erin + Joel 2026-12-29.
+    // Exhaustive at the evaluate() level (not just the default-table
+    // fn): all 9 capabilities x native/wine/darling/dos, plus
+    // qemu/wasm deny-never-ask, plus .COM.
+    use Decision::{Allow, Ask, Deny};
+    let foreign: [(&str, Decision); 9] = [
+        ("fs-read-home", Ask),
+        ("fs-write-home", Ask),
+        ("fs-read-system", Deny),
+        ("network", Ask),
+        ("spawn-process", Deny),
+        ("clipboard", Ask),
+        ("display", Allow),
+        ("audio", Allow),
+        ("devices", Ask),
+    ];
+    let native: [(&str, Decision); 9] = CAPABILITIES.map(|c| (c, Allow));
+    let never: [(&str, Decision); 9] = CAPABILITIES.map(|c| (c, Deny));
+    // (engine, format, arch, expected per-cap table, expected overall)
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [(&'a str, Decision); 9],
+        Decision,
+    );
+    let cases: [Case; 7] = [
+        ("native", "elf", "x86_64", &native, Allow),
+        ("wine", "pe", "x86_64", &foreign, Deny),
+        ("darling", "macho", "x86_64", &foreign, Deny),
+        ("dos", "mz-dos", "none", &foreign, Deny),
+        // .COM routes to dos: dos defaults apply unchanged.
+        ("dos", "com", "none", &foreign, Deny),
+        ("qemu", "elf", "aarch64", &never, Deny),
+        ("wasm", "wasm", "wasm32", &never, Deny),
+    ];
+    let mut dos_mz = None;
+    for (engine, format, arch, want, overall) in cases {
+        let r = req(engine, format, arch, ALL_CAPS);
+        let v = evaluate(&r);
+        assert_eq!(v.decision, overall, "{engine}/{format}");
+        let got: Vec<(&str, Decision)> = v
+            .capability_verdicts
+            .iter()
+            .map(|(c, d)| (c.as_str(), *d))
+            .collect();
+        assert_eq!(got, want.to_vec(), "{engine}/{format} all-9 defaults");
+        if matches!(engine, "qemu" | "wasm") {
+            // Deny, never ask: no ask-door event, ever.
+            assert!(ask_door_event_json(&r, &v).is_none(), "{engine}");
+            assert!(!is_approvable_engine(engine), "{engine}");
+        }
+        if (engine, format) == ("dos", "mz-dos") {
+            dos_mz = Some(got.clone());
+        }
+        if (engine, format) == ("dos", "com") {
+            assert_eq!(
+                Some(got),
+                dos_mz,
+                ".COM defaults must equal mz-dos defaults exactly"
+            );
+        }
+    }
+}

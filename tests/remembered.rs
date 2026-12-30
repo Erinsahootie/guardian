@@ -52,11 +52,13 @@ fn remember_allow_resolves_ask_and_persists() {
     assert!(text.contains(&format!("v1\twine\thash:{HASH}\tnetwork\tallow\t")));
     let (loaded, warnings) = RememberedStore::load(&store);
     assert!(warnings.is_empty() && loaded.len() == 1);
-    // Atomic write left no temp file behind.
+    // Atomic write left no temp file behind. Scoped to this store's
+    // own tmp name: sibling tests save in parallel in the same dir.
     let dir = store.parent().unwrap();
+    let own_tmp = format!(".guardian-remembered-{}-allow.tsv.tmp-", std::process::id());
     assert!(!std::fs::read_dir(dir).unwrap().any(|e| {
         let name = e.unwrap().file_name().to_string_lossy().into_owned();
-        name.contains("guardian-remembered") && name.contains(".tmp-")
+        name.starts_with(&own_tmp)
     }));
     let _ = std::fs::remove_file(&store);
 }
@@ -395,5 +397,86 @@ fn cli_remember_eval_list_revoke_round_trip() {
     ]);
     assert_eq!(code, 0, "{out}");
     assert_eq!(run(&eval_args).0, 2, "ask again after revoke");
+    let _ = std::fs::remove_file(&store);
+}
+
+#[test]
+fn remembered_gate_is_ask_only_exhaustively_and_cannot_upgrade_deny() {
+    // §5 defaults confirmed settled by Erin + Joel 2026-12-29:
+    // remembered decisions are ask-only. Exhaustive gate: every
+    // engine x all 9 capabilities x allow/deny remembers iff the
+    // engine is wine/darling/dos and the cap is ask-class there.
+    use Decision::{Allow, Ask, Deny};
+    let ask_caps = [
+        Capability::FsReadHome,
+        Capability::FsWriteHome,
+        Capability::Network,
+        Capability::Clipboard,
+        Capability::Devices,
+    ];
+    for engine in ["native", "wine", "darling", "dos", "qemu", "wasm", "bogus"] {
+        for cap in Capability::ALL {
+            for decision in [Allow, Deny] {
+                let mut store = RememberedStore::new();
+                let got = store.remember(engine, HASH, cap, decision, 100, 0);
+                let want_ok =
+                    matches!(engine, "wine" | "darling" | "dos") && ask_caps.contains(&cap);
+                assert_eq!(
+                    got.is_ok(),
+                    want_ok,
+                    "{engine}/{cap:?}/{decision:?}: {got:?}"
+                );
+                assert_eq!(store.len(), usize::from(want_ok), "{engine}/{cap:?}");
+            }
+            // Remembering "ask" itself is never a decision.
+            let mut store = RememberedStore::new();
+            assert!(
+                store.remember(engine, HASH, cap, Ask, 100, 0).is_err(),
+                "{engine}/{cap:?} ask must be refused"
+            );
+        }
+    }
+
+    // Hand-edited store cannot upgrade any deny either: allow lines
+    // for both hard-deny caps on all three foreign engines and for
+    // all 9 caps on qemu/wasm are all ignored-with-warning, the
+    // store loads empty, and verdicts stay exactly the §5 defaults.
+    let store = temp_store("no-upgrade");
+    let mut text = String::new();
+    for engine in ["wine", "darling", "dos"] {
+        for cap in ["fs-read-system", "spawn-process"] {
+            text.push_str(&format!("v1\t{engine}\thash:{HASH}\t{cap}\tallow\t1\t0\n"));
+        }
+    }
+    for engine in ["qemu", "wasm"] {
+        for cap in guardian::CAPABILITIES {
+            text.push_str(&format!("v1\t{engine}\thash:{HASH}\t{cap}\tallow\t1\t0\n"));
+        }
+    }
+    std::fs::write(&store, &text).unwrap();
+    let (loaded, warnings) = RememberedStore::load(&store);
+    assert!(loaded.is_empty(), "no deny/qemu/wasm line may load");
+    assert_eq!(warnings.len(), 6 + 18, "{warnings:?}");
+    for (engine, format, arch) in [
+        ("wine", "pe", "x86_64"),
+        ("darling", "macho", "x86_64"),
+        ("dos", "com", "none"),
+        ("qemu", "elf", "aarch64"),
+        ("wasm", "wasm", "wasm32"),
+    ] {
+        let r = req(engine, format, arch, &guardian::CAPABILITIES);
+        let v = evaluate_remembered(&r, Some(HASH), Some(&store));
+        assert_eq!(v.decision, Deny, "{engine}");
+        for cap in [Capability::FsReadSystem, Capability::SpawnProcess] {
+            assert_eq!(v.verdict_for(cap), Some(Deny), "{engine}/{cap:?}");
+        }
+        if matches!(engine, "qemu" | "wasm") {
+            assert!(
+                v.capability_verdicts.iter().all(|(_, d)| *d == Deny),
+                "{engine} all-9 stay deny"
+            );
+            assert!(ask_door_event_json(&r, &v).is_none(), "{engine} never ask");
+        }
+    }
     let _ = std::fs::remove_file(&store);
 }
