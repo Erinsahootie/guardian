@@ -62,6 +62,40 @@ layer: guardian emits, Erin/Rocky renders it (jiggle) and collects
 touch Rocky/Torus. `--warn-door` / `warn_door_event_json` remain as
 deprecated aliases emitting the same ask-door event.
 
+## Remembered decisions (M2)
+
+The store behind `allow_remember_hash`: persistent remembered
+`allow`/`deny` per **binary hash + capability** (engine-scoped, so a
+grant never leaks across engines), for **`ask` capabilities only**.
+
+- Never over a hard deny (`fs-read-system`, `spawn-process` for
+  foreign engines), never an allow-default, never `qemu`/`wasm` or
+  an unknown engine — refused at remember time, ignored-with-warning
+  if hand-edited into the file, and apply only ever rewrites caps
+  whose base verdict is `ask`, so a structural deny cannot be
+  remembered away either.
+- No ambient state: `evaluate` never touches the store.
+  `evaluate_remembered(req, Some(hash), Some(path))` consults it
+  only when the caller passes both. Hash/engine mismatch or an
+  expired entry = ask again.
+- Identity seam (**held, undecided**): identity is the
+  caller-supplied content hash, written `hash:<hex>` (8–128 hex
+  chars; guardian does not hash the binary itself). Signer-vs-hash
+  is not settled — the `hash:` prefix leaves room for a future
+  `signer:<id>` without breaking existing lines.
+- Format v1, hand-rolled TSV, `#` comments ignored, entries sorted:
+
+  ```
+  v1<TAB>engine<TAB>hash:<hex><TAB>capability<TAB>allow|deny<TAB>created_unix<TAB>expires_unix
+  ```
+
+  `expires_unix` 0 = never (no default TTL invented — **held**,
+  Erin's call; `--ttl-days`/`--expires-unix` set one explicitly,
+  `revoke-remembered` removes). Writes are atomic (temp file +
+  fsync + rename, 0600). A corrupt line is ignored and reported
+  (verdict reasons / stderr), never a crash; valid lines still
+  apply. Rewriting drops corrupt lines and reports them.
+
 ## Audit log
 
 Append-only, hash-chained, one line per verdict:
@@ -83,7 +117,13 @@ crypto dependency is allowed; the line format does not change.
 ```sh
 guardian eval --engine wine --format pe --arch i386 \
     --path /opt/app/run.exe --cap display --cap network \
-    --audit audit.log --ask-door
+    --audit audit.log --ask-door \
+    --binary-hash 0123456789abcdef --remembered-store remembered.tsv
+guardian remember --remembered-store remembered.tsv --engine wine \
+    --binary-hash 0123456789abcdef --cap network --decision allow
+guardian list-remembered remembered.tsv
+guardian revoke-remembered remembered.tsv \
+    --binary-hash 0123456789abcdef --cap network
 guardian verify-audit audit.log
 ```
 
@@ -103,4 +143,8 @@ Nine-capability table (§5 defaults per engine), policy matrix
 (allow/ask/deny incl. native/darling i386, qemu/wasm not
 approvable, unknown + wrong-arch default deny), ask-door
 emission/escaping, audit chain append/verify, and
-tamper/delete/reorder detection.
+tamper/delete/reorder detection. Remembered store
+(`tests/remembered.rs`): remember-allow/deny, hard-deny +
+qemu/wasm never rememberable or overridable, corrupt file
+ignore-and-report, revoke (one cap / whole hash), hash/engine
+mismatch asks again, expiry, no-ambient-store, CLI round-trip.

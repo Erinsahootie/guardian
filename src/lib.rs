@@ -658,3 +658,492 @@ pub fn audit_verify(path: &Path) -> io::Result<u64> {
     }
     Ok(expect_seq)
 }
+
+// ---------- Remembered decisions store (M2) ----------
+//
+// Persistent per-binary-hash + per-capability remembered allow/deny
+// for `ask` capabilities only. This is the store behind the
+// ask-door's `allow_remember_hash` choice (and a remembered deny).
+//
+// Identity seam (HELD, undecided): binary identity is the caller-
+// supplied content hash today, written `hash:<hex>` in the file.
+// Signer-vs-hash identity is not settled; the `hash:` prefix is the
+// seam — a future `signer:<id>` identity can join the format without
+// breaking existing lines, and hash entries keep meaning exactly
+// "these bytes", never "this publisher". Guardian does not hash the
+// binary itself: the caller (sniffer/router) supplies the hash, the
+// same hash the Wine prefix naming uses (§6). Hash algorithm is the
+// caller's contract; guardian only requires 8..=128 hex chars.
+//
+// Hard rules, enforced at remember time, at load time, AND at apply
+// time (defence in depth against a hand-edited store):
+// - only capabilities whose §5 default for that engine is `ask` can
+//   be remembered — never over a hard deny (`fs-read-system`,
+//   `spawn-process` for foreign engines), never an allow-default;
+// - `qemu`/`wasm`/unknown engines can never be remembered and a
+//   store entry naming them is ignored with a warning;
+// - applying the store only rewrites caps whose base verdict is
+//   `ask`, so a structural deny (unknown cap, wrong arch, qemu/wasm,
+//   ...) can never be overridden by any entry.
+//
+// No ambient state: [`evaluate`] never touches the store. Only
+// [`evaluate_remembered`], given an explicit store path and binary
+// hash by the caller, consults it.
+//
+// File format v1 (hand-rolled, std-only): UTF-8 text, one entry per
+// line, TAB-separated, `#` comments and blank lines ignored:
+//
+//   v1<TAB>engine<TAB>hash:<hex><TAB>capability<TAB>allow|deny
+//      <TAB>created_unix<TAB>expires_unix
+//
+// `expires_unix` 0 = never expires (explicit revoke is the removal
+// path; a default TTL is HELD pending Erin's confirmation, so none
+// is invented here). Entries are written sorted by
+// (engine, hash, capability) for stable diffs. Writes are atomic:
+// temp file in the same directory, fsync, rename over the target
+// (0600 on Unix). A corrupt line never crashes anything: load
+// ignores it and returns a warning naming the line; valid lines in
+// the same file still apply. Rewriting (remember/revoke) drops
+// corrupt lines and reports them in the returned warnings.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// One remembered decision. `decision` is `Allow` or `Deny`, never
+/// `Ask` (remembering "ask me again" is just not remembering).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RememberedEntry {
+    pub engine: String,
+    /// Binary content hash, lowercase hex, without the `hash:` prefix.
+    pub binary_hash: String,
+    pub capability: Capability,
+    pub decision: Decision,
+    pub created_unix: u64,
+    /// 0 = never expires.
+    pub expires_unix: u64,
+}
+
+impl RememberedEntry {
+    pub fn is_expired(&self, now_unix: u64) -> bool {
+        self.expires_unix != 0 && now_unix >= self.expires_unix
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "v1\t{}\thash:{}\t{}\t{}\t{}\t{}",
+            self.engine,
+            self.binary_hash,
+            self.capability.as_str(),
+            self.decision.as_str(),
+            self.created_unix,
+            self.expires_unix
+        )
+    }
+}
+
+/// Normalise/validate a caller-supplied binary hash: 8..=128 hex
+/// chars, returned lowercase. `None` = not a hash we will key on.
+pub fn normalize_binary_hash(hash: &str) -> Option<String> {
+    let h = hash.strip_prefix("hash:").unwrap_or(hash);
+    if (8..=128).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(h.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Why a decision may not be remembered, or `None` if it may. The
+/// single gate used by remember, load, and (implicitly) apply.
+fn remember_refusal(engine: &str, cap: Capability, decision: Decision) -> Option<String> {
+    if decision == Decision::Ask {
+        return Some("cannot remember an ask decision".into());
+    }
+    if !is_approvable_engine(engine) {
+        return Some(format!(
+            "engine {engine} is not approvable (qemu/wasm/unknown are never rememberable)"
+        ));
+    }
+    match default_capability_verdict(engine, cap) {
+        Decision::Ask => None,
+        Decision::Deny => Some(format!(
+            "{} is hard-deny for {engine}; remembered decisions never override a hard deny",
+            cap.as_str()
+        )),
+        Decision::Allow => Some(format!(
+            "{} already allows for {engine}; nothing to remember",
+            cap.as_str()
+        )),
+    }
+}
+
+/// In-memory remembered-decisions store, keyed by
+/// (engine, binary_hash, capability). Engine is part of the key so a
+/// grant remembered under one engine never leaks to another engine
+/// interpreting the same bytes.
+#[derive(Debug, Default, Clone)]
+pub struct RememberedStore {
+    entries: BTreeMap<(String, String, Capability), RememberedEntry>,
+}
+
+impl RememberedStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// All entries, sorted by (engine, hash, capability).
+    pub fn entries(&self) -> Vec<&RememberedEntry> {
+        self.entries.values().collect()
+    }
+
+    pub fn get(
+        &self,
+        engine: &str,
+        binary_hash: &str,
+        cap: Capability,
+    ) -> Option<&RememberedEntry> {
+        let hash = normalize_binary_hash(binary_hash)?;
+        self.entries.get(&(engine.to_string(), hash, cap))
+    }
+
+    /// Insert/replace one entry after the remember gate. Returns the
+    /// refusal reason on `Err`; the store is unchanged then.
+    pub fn remember(
+        &mut self,
+        engine: &str,
+        binary_hash: &str,
+        cap: Capability,
+        decision: Decision,
+        created_unix: u64,
+        expires_unix: u64,
+    ) -> Result<(), String> {
+        if let Some(why) = remember_refusal(engine, cap, decision) {
+            return Err(why);
+        }
+        let hash = normalize_binary_hash(binary_hash)
+            .ok_or_else(|| format!("invalid binary hash: {binary_hash}"))?;
+        if expires_unix != 0 && expires_unix <= created_unix {
+            return Err("expires_unix must be 0 (never) or after created_unix".into());
+        }
+        self.entries.insert(
+            (engine.to_string(), hash.clone(), cap),
+            RememberedEntry {
+                engine: engine.to_string(),
+                binary_hash: hash,
+                capability: cap,
+                decision,
+                created_unix,
+                expires_unix,
+            },
+        );
+        Ok(())
+    }
+
+    /// Remove entries matching the hash, optionally narrowed by
+    /// engine and/or capability. Returns how many were removed.
+    pub fn revoke(
+        &mut self,
+        engine: Option<&str>,
+        binary_hash: &str,
+        cap: Option<Capability>,
+    ) -> usize {
+        let Some(hash) = normalize_binary_hash(binary_hash) else {
+            return 0;
+        };
+        let before = self.entries.len();
+        self.entries.retain(|(e, h, c), _| {
+            !(h == &hash
+                && engine.is_none_or(|want| e == want)
+                && cap.is_none_or(|want| *c == want))
+        });
+        before - self.entries.len()
+    }
+
+    /// Parse store text. Corrupt/invalid lines are ignored and
+    /// reported in the warnings; valid lines still load. Never fails.
+    pub fn parse(text: &str) -> (Self, Vec<String>) {
+        let mut store = Self::new();
+        let mut warnings = Vec::new();
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            match parse_store_line(line) {
+                Ok(entry) => {
+                    // Duplicate key in file: last line wins, same as
+                    // an upsert; note it so hand-edits are visible.
+                    let key = (
+                        entry.engine.clone(),
+                        entry.binary_hash.clone(),
+                        entry.capability,
+                    );
+                    if store.entries.insert(key, entry).is_some() {
+                        warnings.push(format!(
+                            "remembered-store line {}: duplicate entry, last wins",
+                            i + 1
+                        ));
+                    }
+                }
+                Err(why) => {
+                    warnings.push(format!("remembered-store line {} ignored: {why}", i + 1))
+                }
+            }
+        }
+        (store, warnings)
+    }
+
+    /// Load from disk. Missing file = empty store, no warning.
+    /// Unreadable/non-UTF-8/corrupt file = empty-or-partial store
+    /// plus warnings. Never crashes the verdict path.
+    pub fn load(path: &Path) -> (Self, Vec<String>) {
+        match std::fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Self::parse(&text),
+                Err(_) => (
+                    Self::new(),
+                    vec![format!(
+                        "remembered-store {} ignored: not valid UTF-8",
+                        path.display()
+                    )],
+                ),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Self::new(), Vec::new()),
+            Err(e) => (
+                Self::new(),
+                vec![format!("remembered-store {} ignored: {e}", path.display())],
+            ),
+        }
+    }
+
+    /// Serialise (header + sorted entries), the exact file format.
+    pub fn to_text(&self) -> String {
+        let mut out = String::from(
+            "# guardian remembered decisions v1\n\
+             # v1<TAB>engine<TAB>hash:<hex><TAB>capability<TAB>allow|deny\
+             <TAB>created_unix<TAB>expires_unix (0=never)\n\
+             # ask-capabilities only; qemu/wasm and hard-deny caps are \
+             never rememberable.\n",
+        );
+        for entry in self.entries.values() {
+            out.push_str(&entry.to_line());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Atomic save: temp file in the same directory + fsync + rename.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let mut tmp: PathBuf = dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "remembered".into());
+        tmp.push(format!(".{name}.tmp-{}", std::process::id()));
+        let write_tmp = || -> io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        // Best-effort directory fsync so the rename itself is durable.
+        if let Some(d) = dir {
+            if let Ok(f) = std::fs::File::open(d) {
+                let _ = f.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_store_line(line: &str) -> Result<RememberedEntry, String> {
+    let f: Vec<&str> = line.split('\t').collect();
+    if f.len() != 7 || f[0] != "v1" {
+        return Err("expected 7 TAB-separated fields starting with v1".into());
+    }
+    let engine = f[1];
+    let hash = f[2]
+        .strip_prefix("hash:")
+        .and_then(normalize_binary_hash)
+        .ok_or_else(|| format!("bad binary identity: {}", f[2]))?;
+    let cap = Capability::parse(f[3]).ok_or_else(|| format!("unknown capability: {}", f[3]))?;
+    let decision = match f[4] {
+        "allow" => Decision::Allow,
+        "deny" => Decision::Deny,
+        other => return Err(format!("bad remembered decision: {other}")),
+    };
+    let created_unix: u64 = f[5].parse().map_err(|_| "bad created_unix".to_string())?;
+    let expires_unix: u64 = f[6].parse().map_err(|_| "bad expires_unix".to_string())?;
+    if expires_unix != 0 && expires_unix <= created_unix {
+        return Err("expires_unix not after created_unix".into());
+    }
+    // Same gate as remember(): a hand-edited hard-deny / qemu / wasm
+    // entry is corrupt as far as policy is concerned.
+    if let Some(why) = remember_refusal(engine, cap, decision) {
+        return Err(why);
+    }
+    Ok(RememberedEntry {
+        engine: engine.to_string(),
+        binary_hash: hash,
+        capability: cap,
+        decision,
+        created_unix,
+        expires_unix,
+    })
+}
+
+/// Load, upsert one remembered decision, save atomically. Returns
+/// load warnings (corrupt lines dropped by the rewrite). Refusals
+/// (hard deny, qemu/wasm, bad hash, ...) are `InvalidInput` errors
+/// and leave the file untouched.
+pub fn remember_decision(
+    path: &Path,
+    engine: &str,
+    binary_hash: &str,
+    cap: Capability,
+    decision: Decision,
+    expires_unix: u64,
+) -> io::Result<Vec<String>> {
+    let (mut store, warnings) = RememberedStore::load(path);
+    store
+        .remember(engine, binary_hash, cap, decision, now_unix(), expires_unix)
+        .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+    store.save(path)?;
+    Ok(warnings)
+}
+
+/// Load, revoke matching entries, save atomically (only if something
+/// was removed). Returns (removed count, load warnings).
+pub fn revoke_remembered(
+    path: &Path,
+    engine: Option<&str>,
+    binary_hash: &str,
+    cap: Option<Capability>,
+) -> io::Result<(usize, Vec<String>)> {
+    let (mut store, warnings) = RememberedStore::load(path);
+    let removed = store.revoke(engine, binary_hash, cap);
+    if removed > 0 {
+        store.save(path)?;
+    }
+    Ok((removed, warnings))
+}
+
+/// Apply a loaded store to a base verdict at time `now_unix`. Only
+/// caps whose base verdict is `Ask` can change; expired entries are
+/// ignored (and noted). Overall decision is recomputed from the
+/// per-capability map, except a base overall `Deny` with no denied
+/// cap (structural deny, qemu/wasm, no caps) stays `Deny`.
+pub fn apply_remembered(
+    req: &Request,
+    base: Verdict,
+    binary_hash: &str,
+    store: &RememberedStore,
+    now_unix: u64,
+) -> Verdict {
+    let Some(hash) = normalize_binary_hash(binary_hash) else {
+        let mut v = base;
+        v.reasons.push(format!(
+            "remembered-store not consulted: invalid binary hash {binary_hash}"
+        ));
+        return v;
+    };
+    let mut verdict = base;
+    let mut applied = false;
+    for (cap, cap_verdict) in &mut verdict.capability_verdicts {
+        if *cap_verdict != Decision::Ask {
+            continue; // allow stays, hard deny stays — never overridden
+        }
+        let Some(entry) = store.get(&req.engine, &hash, *cap) else {
+            continue; // no entry (incl. hash/engine mismatch): ask again
+        };
+        if entry.is_expired(now_unix) {
+            verdict.reasons.push(format!(
+                "{}: remembered {} for hash:{} expired; asking again",
+                cap.as_str(),
+                entry.decision.as_str(),
+                hash
+            ));
+            continue;
+        }
+        *cap_verdict = entry.decision;
+        applied = true;
+        verdict.reasons.push(format!(
+            "{}: remembered {} for hash:{} (per binary hash + capability)",
+            cap.as_str(),
+            entry.decision.as_str(),
+            hash
+        ));
+    }
+    if applied {
+        let mut decision = Decision::Allow;
+        for (_, d) in &verdict.capability_verdicts {
+            if d.severity() > decision.severity() {
+                decision = *d;
+            }
+        }
+        // Structural deny (no denied cap in the map) cannot be
+        // upgraded; in practice `applied` implies an ask cap existed,
+        // which implies a structurally valid request.
+        if verdict.decision == Decision::Deny
+            && !verdict
+                .capability_verdicts
+                .iter()
+                .any(|(_, d)| *d == Decision::Deny)
+        {
+            decision = Decision::Deny;
+        }
+        verdict.decision = decision;
+    }
+    verdict
+}
+
+/// [`evaluate`] plus the remembered store — but only when the caller
+/// explicitly passes both a store path and the binary hash. Either
+/// missing = plain [`evaluate`], no ambient state, no file touched.
+/// Store load warnings are appended to the verdict reasons
+/// (ignore-and-report, never crash).
+pub fn evaluate_remembered(
+    req: &Request,
+    binary_hash: Option<&str>,
+    store_path: Option<&Path>,
+) -> Verdict {
+    evaluate_remembered_at(req, binary_hash, store_path, now_unix())
+}
+
+/// [`evaluate_remembered`] at an explicit time (expiry tests, replay).
+pub fn evaluate_remembered_at(
+    req: &Request,
+    binary_hash: Option<&str>,
+    store_path: Option<&Path>,
+    now_unix: u64,
+) -> Verdict {
+    let base = evaluate(req);
+    let (Some(hash), Some(path)) = (binary_hash, store_path) else {
+        return base;
+    };
+    let (store, warnings) = RememberedStore::load(path);
+    let mut verdict = apply_remembered(req, base, hash, &store, now_unix);
+    verdict.reasons.extend(warnings);
+    verdict
+}
