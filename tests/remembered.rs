@@ -402,7 +402,7 @@ fn cli_remember_eval_list_revoke_round_trip() {
 
 #[test]
 fn remembered_gate_is_ask_only_exhaustively_and_cannot_upgrade_deny() {
-    // §5 defaults confirmed settled by Erin + Joel 2026-12-29:
+    // §5 defaults confirmed settled by the maintainers 2026-12-29:
     // remembered decisions are ask-only. Exhaustive gate: every
     // engine x all 9 capabilities x allow/deny remembers iff the
     // engine is wine/darling/dos and the cap is ask-class there.

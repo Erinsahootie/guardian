@@ -415,7 +415,7 @@ fn audit_chain_detects_tamper_delete_and_reorder() {
 
 #[test]
 fn settled_section_5_defaults_at_evaluate_level_all_engines() {
-    // §5 default matrix confirmed settled by Erin + Joel 2026-12-29.
+    // §5 default matrix confirmed settled by the maintainers 2026-12-29.
     // Exhaustive at the evaluate() level (not just the default-table
     // fn): all 9 capabilities x native/wine/darling/dos, plus
     // qemu/wasm deny-never-ask, plus .COM.

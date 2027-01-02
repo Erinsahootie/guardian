@@ -19,6 +19,8 @@
 //! and `--remembered-store` are passed (no ambient state); it can
 //! resolve `ask` caps only, never a hard deny or qemu/wasm.
 //! Exit codes: allow 0, ask 2, deny 3, usage 64, io error 1.
+//! Headless: verdicts and ask-door JSON are rendered by the desktop
+//! UI, which collects the user's decision.
 
 use guardian::{
     ask_door_event_json, audit_append, audit_verify, evaluate_remembered, remember_decision,
@@ -47,6 +49,7 @@ engines: native(elf/x86_64|i386) wine(pe/x86_64|i386-WoW64)
          later/not approvable (always deny): qemu wasm
 exit: allow 0, ask 2, deny 3, usage 64";
 
+/// CLI entry point: parse arguments, dispatch, set the exit code. Headless; output is consumed by the launcher and GUI.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -74,11 +77,13 @@ fn main() -> ExitCode {
     }
 }
 
+/// Print usage to stderr and return the usage exit code.
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(64)
 }
 
+/// Run the `eval` subcommand: evaluate policy and emit the verdict/ask-door JSON for the desktop UI.
 fn eval(args: &[String]) -> ExitCode {
     let (mut engine, mut format, mut arch, mut path) = (None, None, None, None);
     let mut caps: Vec<String> = Vec::new();
@@ -159,6 +164,7 @@ fn eval(args: &[String]) -> ExitCode {
     ExitCode::from(verdict.decision.exit_code() as u8)
 }
 
+/// Print warnings to stderr, one per line.
 fn report_warnings(warnings: &[String]) {
     for w in warnings {
         eprintln!("warning: {w}");
@@ -180,6 +186,7 @@ fn flag_pairs(args: &[String]) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// Value of a `--flag value` pair, when present.
 fn flag<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
     pairs
         .iter()
@@ -187,6 +194,7 @@ fn flag<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Run the `remember` subcommand: store a remembered decision.
 fn remember(args: &[String]) -> ExitCode {
     let Some(pairs) = flag_pairs(args) else {
         return usage();
@@ -232,7 +240,7 @@ fn remember(args: &[String]) -> ExitCode {
                 return usage();
             }
         },
-        (None, None) => 0, // never; no default TTL (held, Erin's call)
+        (None, None) => 0, // never; no default TTL (held, the maintainers' call)
         (Some(_), Some(_)) => {
             eprintln!("--ttl-days and --expires-unix are mutually exclusive");
             return usage();
@@ -260,6 +268,7 @@ fn remember(args: &[String]) -> ExitCode {
     }
 }
 
+/// Run the remembered-decisions listing for the UI/CLI.
 fn list_remembered(file: &str) -> ExitCode {
     let (store, warnings) = RememberedStore::load(Path::new(file));
     report_warnings(&warnings);
@@ -282,6 +291,7 @@ fn list_remembered(file: &str) -> ExitCode {
     ExitCode::from(0)
 }
 
+/// Run the `revoke` subcommand: remove remembered decisions.
 fn revoke(args: &[String]) -> ExitCode {
     let Some(file) = args.first() else {
         return usage();

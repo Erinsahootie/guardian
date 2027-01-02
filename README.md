@@ -19,7 +19,7 @@ Exactly nine capabilities (AI-SPEC.md §5, in spec order):
 `spawn-process`, `clipboard`, `display`, `audio`, `devices`.
 
 Default verdicts — the §5 matrix below is **settled, confirmed by
-Erin + Joel 2026-12-29** (not a proposal):
+the maintainers 2026-12-29** (not a proposal):
 
 | Capability | `native` | `wine` / `darling` / `dos` | `qemu` / `wasm` |
 |---|---|---|---|
@@ -38,7 +38,7 @@ Erin + Joel 2026-12-29** (not a proposal):
 - `.COM` routes to `dos`, so the `dos` column applies to `.COM`
   unchanged — no separate `.COM` defaults.
 - **`qemu` / `wasm` are not approvable — settled default `deny`,
-  never `ask`** (confirmed Erin + Joel 2026-12-29). They are kept
+  never `ask`** (confirmed the maintainers 2026-12-29). They are kept
   in the engine set with `routed: false`, but a request naming
   them is always overall `deny` with every requested capability
   `deny` — even with no capabilities requested — and no ask-door
@@ -60,7 +60,7 @@ An `ask` verdict can emit one line of JSON conforming to
 [`docs/ask-door.schema.json`](docs/ask-door.schema.json)
 (`schema: guardian.ask_door/1`), including the per-capability
 verdict map. That event is the entire interface to the desktop
-layer: guardian emits, Erin/Rocky renders it (jiggle) and collects
+layer: guardian emits, the desktop layer (Rocky) renders it (jiggle) and collects
 `allow_once` / `allow_remember_hash` / `deny`. Guardian does not
 touch Rocky/Torus. `--warn-door` / `warn_door_event_json` remain as
 deprecated aliases emitting the same ask-door event.
@@ -93,7 +93,7 @@ grant never leaks across engines), for **`ask` capabilities only**.
   ```
 
   `expires_unix` 0 = never (no default TTL invented — **held**,
-  Erin's call; `--ttl-days`/`--expires-unix` set one explicitly,
+  the maintainers' call; `--ttl-days`/`--expires-unix` set one explicitly,
   `revoke-remembered` removes). Writes are atomic (temp file +
   fsync + rename, 0600). A corrupt line is ignored and reported
   (verdict reasons / stderr), never a crash; valid lines still
@@ -155,3 +155,12 @@ qemu/wasm never rememberable or overridable (incl. hand-edited
 store), corrupt file
 ignore-and-report, revoke (one cap / whole hash), hash/engine
 mismatch asks again, expiry, no-ambient-store, CLI round-trip.
+
+## Documentation
+
+- Project documentation: see the `docs/` directory.
+- [Style guide](docs/STYLE.md) — design, documentation, and code style for this project family.
+
+## Licence
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

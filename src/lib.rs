@@ -33,11 +33,13 @@
 //! Guardian only *decides* and *emits events*. It does not launch
 //! anything, and it does not touch Rocky/Torus: an `Ask` decision
 //! yields an ask-door event JSON document (see
-//! `docs/ask-door.schema.json`) that the desktop layer (Erin's
-//! interface) may render, e.g. as a Rocky jiggle, collecting
+//! `docs/ask-door.schema.json`) that the desktop layer (desktop interface)
+//!  may render, e.g. as a Rocky jiggle, collecting
 //! `allow_once` / `allow_remember_hash` / `deny`. What the user
 //! answers at that door is the caller's business; guardian records
 //! the decision in the audit log either way.
+//! Headless: verdicts and ask-door JSON are rendered by the desktop
+//! UI, which collects the user's decision.
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -76,10 +78,12 @@ impl Capability {
         Self::Devices,
     ];
 
+    /// Parse the input; errors name the failure in plain language.
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|c| c.as_str() == s)
     }
 
+    /// Stable string form used in JSON reports and the UI.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::FsReadHome => "fs-read-home",
@@ -122,6 +126,7 @@ pub struct Request {
 }
 
 impl Request {
+    /// Construct a new value with the given fields.
     pub fn new(engine: &str, format: &str, arch: &str, path: &str, caps: &[&str]) -> Self {
         let mut capabilities = BTreeSet::new();
         let mut unknown_capabilities = Vec::new();
@@ -157,6 +162,7 @@ pub enum Decision {
 }
 
 impl Decision {
+    /// Stable string form used in JSON reports and the UI.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Allow => "allow",
@@ -172,6 +178,7 @@ impl Decision {
             Self::Deny => 3,
         }
     }
+    /// Ordering rank for decisions, most restrictive first.
     fn severity(&self) -> u8 {
         match self {
             Self::Allow => 0,
@@ -195,6 +202,7 @@ pub struct Verdict {
 }
 
 impl Verdict {
+    /// Decision recorded for one capability, when present.
     pub fn verdict_for(&self, cap: Capability) -> Option<Decision> {
         self.capability_verdicts
             .iter()
@@ -266,6 +274,7 @@ pub const ENGINES: &[EngineRule] = &[
     },
 ];
 
+/// Default policy rule for an engine, when one is defined.
 fn engine_rule(engine: &str) -> Option<&'static EngineRule> {
     ENGINES.iter().find(|e| e.name == engine)
 }
@@ -429,6 +438,7 @@ pub fn evaluate(req: &Request) -> Verdict {
 
 // ---------- JSON (hand-rolled, std-only) ----------
 
+/// Escape a string for inclusion in JSON output.
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for ch in s.chars() {
@@ -445,6 +455,7 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+/// Render a string list as a JSON array.
 fn json_str_array(items: &[String]) -> String {
     let inner: Vec<String> = items
         .iter()
@@ -453,6 +464,7 @@ fn json_str_array(items: &[String]) -> String {
     format!("[{}]", inner.join(","))
 }
 
+/// Render per-capability verdicts as JSON for the ask-door UI event.
 fn json_capability_verdicts(verdict: &Verdict) -> String {
     let inner: Vec<String> = verdict
         .capability_verdicts
@@ -462,6 +474,7 @@ fn json_capability_verdicts(verdict: &Verdict) -> String {
     format!("{{{}}}", inner.join(","))
 }
 
+/// Current Unix time in seconds.
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -495,7 +508,7 @@ pub fn verdict_json(req: &Request, verdict: &Verdict) -> String {
 
 /// Ask-door event JSON, emitted only for `Ask` verdicts on an
 /// approvable engine with no denied capability. This is the whole
-/// interface to the desktop layer: guardian emits, Erin/Rocky
+/// interface to the desktop layer: guardian emits, the desktop layer (Rocky)
 /// renders (jiggle etc.). Schema: `docs/ask-door.schema.json`.
 ///
 /// The engine/denied-capability guards are defence in depth for
@@ -551,6 +564,7 @@ pub fn warn_door_event_json(req: &Request, verdict: &Verdict) -> Option<String> 
 // Upgrade path: swap `fnv1a64` for SHA-256 when a crypto dep is allowed;
 // the line format does not change.
 
+/// FNV-1a 64-bit hash, used for audit-chain linking.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -560,6 +574,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Hash one audit-log link from sequence, previous hash, and payload.
 fn chain_hash(seq: u64, prev: u64, payload: &str) -> u64 {
     let mut buf = Vec::with_capacity(payload.len() + 24);
     buf.extend_from_slice(&seq.to_le_bytes());
@@ -578,6 +593,7 @@ fn format_line(seq: u64, prev: u64, payload: &str) -> String {
     )
 }
 
+/// Parse one audit-log line into its fields.
 fn parse_line(line: &str) -> Option<(u64, u64, u64, &str)> {
     let mut parts = line.splitn(4, '\t');
     let seq: u64 = parts.next()?.parse().ok()?;
@@ -697,7 +713,7 @@ pub fn audit_verify(path: &Path) -> io::Result<u64> {
 //      <TAB>created_unix<TAB>expires_unix
 //
 // `expires_unix` 0 = never expires (explicit revoke is the removal
-// path; a default TTL is HELD pending Erin's confirmation, so none
+// path; a default TTL is HELD pending maintainer confirmation, so none
 // is invented here). Entries are written sorted by
 // (engine, hash, capability) for stable diffs. Writes are atomic:
 // temp file in the same directory, fsync, rename over the target
@@ -724,9 +740,11 @@ pub struct RememberedEntry {
 }
 
 impl RememberedEntry {
+    /// Whether this entry has expired at the given Unix time.
     pub fn is_expired(&self, now_unix: u64) -> bool {
         self.expires_unix != 0 && now_unix >= self.expires_unix
     }
+    /// Serialise to the on-disk line format.
     fn to_line(&self) -> String {
         format!(
             "v1\t{}\thash:{}\t{}\t{}\t{}\t{}",
@@ -785,14 +803,17 @@ pub struct RememberedStore {
 }
 
 impl RememberedStore {
+    /// Construct a new value with the given fields.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Number of stored entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Whether no entries are stored.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -802,6 +823,7 @@ impl RememberedStore {
         self.entries.values().collect()
     }
 
+    /// Look up a value by key; `None` when absent.
     pub fn get(
         &self,
         engine: &str,
@@ -977,6 +999,7 @@ impl RememberedStore {
     }
 }
 
+/// Parse one remembered-decisions store line.
 fn parse_store_line(line: &str) -> Result<RememberedEntry, String> {
     let f: Vec<&str> = line.split('\t').collect();
     if f.len() != 7 || f[0] != "v1" {
